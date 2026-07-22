@@ -1,0 +1,17 @@
+# Secrets — never commit these
+.env
+
+# Stored per-user memory (user data)
+user_memory.json
+user_memory.json.tmp
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+env/
+
+# OS junk
+.DS_Store
+Thumbs.db

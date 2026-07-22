@@ -1,0 +1,413 @@
+"""
+A Discord chatbot.
+
+  * Replies whenever you @mention (ping) it — via OpenAI or a local Ollama
+    model, your choice (REPLY_BACKEND in .env).
+  * Reads recent channel messages for context before replying.
+  * !scan / !scanserver summarize past messages on demand.
+  * Per-user memory: a LOCAL Ollama model distills each person into a short
+    profile it keeps updated — both live as they chat and, on first startup,
+    by backfilling from existing channel history. Memory work costs $0 and
+    stays on your machine; only the chat replies use the OpenAI API.
+
+Run it with:  python bot.py
+Config lives in a .env file (copy .env.example -> .env first).
+"""
+
+import asyncio
+import json
+import os
+import discord
+from openai import OpenAI
+from dotenv import load_dotenv
+
+# ---------------------------------------------------------------------------
+# Configuration
+# ---------------------------------------------------------------------------
+load_dotenv()
+
+DISCORD_TOKEN = os.environ["DISCORD_TOKEN"]
+
+# --- Replies: pick the backend ("openai" or "ollama") ---
+REPLY_BACKEND = os.environ.get("REPLY_BACKEND", "openai").lower()
+
+# OpenAI reply model (used when REPLY_BACKEND=openai).
+OPENAI_MODEL = os.environ.get("OPENAI_MODEL", "gpt-4o-mini")
+
+# --- Memory: local Ollama (OpenAI-compatible endpoint) ---
+OLLAMA_MODEL = os.environ.get("OLLAMA_MODEL", "llama3.2")
+OLLAMA_BASE_URL = os.environ.get("OLLAMA_BASE_URL", "http://localhost:11434/v1")
+
+# --- Backfill: read existing history once, on first startup ---
+BACKFILL_ENABLED = os.environ.get("BACKFILL", "on").lower() not in ("0", "off", "false", "no")
+BACKFILL_LIMIT = int(os.environ.get("BACKFILL_LIMIT", "200"))  # messages per channel
+
+# How many recent messages to feed the model as context when replying to a ping.
+CONTEXT_MESSAGES = 15
+
+# Memory tuning.
+FOLD_THRESHOLD = 8   # fold buffered messages into the profile after this many
+MAX_BUFFER = 60      # cap unfolded messages per user (e.g. if Ollama is down)
+
+# The bot's personality (used for replies).
+SYSTEM_PROMPT = (
+    "You are a helpful, friendly chatbot in a Discord server. "
+    "Answer questions and chat naturally. Keep replies clear and reasonably "
+    "concise. You're in a casual chat, so a relaxed tone is fine. "
+    "You may be given a short profile of the person you're talking to. "
+    "Use it naturally when relevant, but don't recite it back or be creepy "
+    "about what you remember."
+)
+
+# System prompt for the Ollama memory model.
+PROFILE_SYSTEM = (
+    "You maintain a concise memory profile about a single Discord user. "
+    "Given their existing profile and some new messages from them, output an "
+    "updated profile: a short bullet list of durable facts and preferences "
+    "(interests, personality, recurring topics, things they've stated about "
+    "themselves). Merge new info with the old, drop nothing important, and "
+    "leave out one-off chatter and small talk. Keep it under ~150 words. "
+    "Output ONLY the profile text, no preamble."
+)
+
+# OpenAI client (replies). Built only if a key is present, so a fully-local
+# (Ollama-only) setup doesn't require an OpenAI key.
+openai_client = OpenAI() if os.environ.get("OPENAI_API_KEY") else None
+
+# Ollama client (memory) talks to the local Ollama server. The api_key is
+# required by the SDK but ignored by Ollama.
+ollama_client = OpenAI(base_url=OLLAMA_BASE_URL, api_key="ollama")
+
+# Discord needs the "message content" intent to read message text.
+intents = discord.Intents.default()
+intents.message_content = True
+client = discord.Client(intents=intents)
+
+
+# ---------------------------------------------------------------------------
+# Per-user memory (persisted to JSON; profiles built by the local Ollama model)
+#
+# File shape:
+#   { "<user_id>": {"name": str, "profile": str, "buffer": [str, ...]} }
+# ---------------------------------------------------------------------------
+MEMORY_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "user_memory.json")
+
+
+def load_memory():
+    try:
+        with open(MEMORY_FILE, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except (FileNotFoundError, json.JSONDecodeError):
+        return {}
+
+
+def save_memory(mem):
+    # Write to a temp file first, then replace — avoids a corrupt file on crash.
+    tmp = MEMORY_FILE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(mem, f, ensure_ascii=False, indent=2)
+    os.replace(tmp, MEMORY_FILE)
+
+
+def _chunks(seq, n):
+    for i in range(0, len(seq), n):
+        yield seq[i : i + n]
+
+
+def ollama_distill(name, existing_profile, new_messages):
+    """Blocking Ollama call: merge new messages into a user's profile."""
+    joined = "\n".join(f"- {m}" for m in new_messages)
+    prompt = (
+        f"User: {name}\n\n"
+        f"Existing profile:\n{existing_profile or '(none yet)'}\n\n"
+        f"New messages from this user:\n{joined}\n\n"
+        "Produce the updated profile."
+    )
+    resp = ollama_client.chat.completions.create(
+        model=OLLAMA_MODEL,
+        max_tokens=350,
+        messages=[
+            {"role": "system", "content": PROFILE_SYSTEM},
+            {"role": "user", "content": prompt},
+        ],
+    )
+    return (resp.choices[0].message.content or "").strip()
+
+
+async def remember_message(user_id, name, text):
+    """Buffer a user's message; fold it into their profile once enough pile up."""
+    mem = load_memory()
+    entry = mem.setdefault(str(user_id), {"name": name, "profile": "", "buffer": []})
+    entry["name"] = name
+    entry.setdefault("buffer", []).append(text)
+    entry["buffer"] = entry["buffer"][-MAX_BUFFER:]
+    save_memory(mem)
+    if len(entry["buffer"]) >= FOLD_THRESHOLD:
+        # Run the (blocking) Ollama call off the event loop.
+        await asyncio.to_thread(fold_user_sync, user_id)
+
+
+def fold_user_sync(user_id):
+    """Blocking: distill a user's buffered messages into their profile."""
+    entry = load_memory().get(str(user_id))
+    if not entry or not entry.get("buffer"):
+        return
+    pending = list(entry["buffer"])
+    try:
+        new_profile = ollama_distill(entry.get("name", ""), entry.get("profile", ""), pending)
+    except Exception as e:
+        print(f"[memory] Ollama distill failed (keeping buffer to retry): {e}")
+        return
+    # Reload fresh in case new messages arrived while Ollama was working.
+    mem = load_memory()
+    entry = mem.setdefault(str(user_id), {"name": "", "profile": "", "buffer": []})
+    entry["profile"] = new_profile
+    entry["buffer"] = entry.get("buffer", [])[len(pending):]  # keep any added meanwhile
+    save_memory(mem)
+
+
+def user_notes(user_id):
+    """What we know about this user, for injecting into a reply. '' if nothing."""
+    entry = load_memory().get(str(user_id))
+    if not entry:
+        return ""
+    profile = (entry.get("profile") or "").strip()
+    if profile:
+        return f"Profile of {entry['name']} (from past messages):\n{profile}"
+    # Fallback (e.g. Ollama not running yet): show raw buffered messages.
+    buf = entry.get("buffer") or []
+    if buf:
+        lines = "\n".join(f"- {m}" for m in buf[-15:])
+        return f"Recent messages from {entry['name']}:\n{lines}"
+    return ""
+
+
+def forget_user(user_id):
+    """Delete everything remembered about a user. Returns True if there was anything."""
+    mem = load_memory()
+    if str(user_id) in mem:
+        del mem[str(user_id)]
+        save_memory(mem)
+        return True
+    return False
+
+
+def backfill_user_sync(user_id, name, messages):
+    """Blocking: build a user's profile from their historical messages."""
+    if not messages:
+        return
+    existing = load_memory().get(str(user_id), {})
+    profile = existing.get("profile", "")
+    try:
+        for chunk in _chunks(messages, 40):
+            profile = ollama_distill(name, profile, chunk)
+    except Exception as e:
+        print(f"[backfill] Ollama failed for {name}: {e}")
+        return
+    # Reload fresh so we don't clobber messages buffered during the backfill.
+    mem = load_memory()
+    entry = mem.setdefault(str(user_id), {"name": name, "profile": "", "buffer": []})
+    entry["name"] = name
+    entry["profile"] = profile
+    save_memory(mem)
+
+
+async def run_backfill():
+    """On first startup, read existing channel history and build profiles."""
+    try:
+        await asyncio.sleep(1)  # let the connection settle
+        print(f"[backfill] scanning up to {BACKFILL_LIMIT} messages per channel...")
+        per_user = {}
+        for guild in client.guilds:
+            for channel in guild.text_channels:
+                perms = channel.permissions_for(guild.me)
+                if not perms.read_message_history:
+                    continue
+                try:
+                    async for msg in channel.history(limit=BACKFILL_LIMIT):
+                        if msg.author.bot or not msg.content or msg.content.startswith("!"):
+                            continue
+                        u = per_user.setdefault(
+                            msg.author.id,
+                            {"name": msg.author.display_name, "messages": []},
+                        )
+                        u["messages"].append(msg.content)
+                except discord.Forbidden:
+                    continue
+                except Exception as e:
+                    print(f"[backfill] skip #{channel.name}: {e}")
+        total = sum(len(d["messages"]) for d in per_user.values())
+        print(f"[backfill] {total} messages from {len(per_user)} user(s); distilling via Ollama...")
+        for uid, data in per_user.items():
+            data["messages"].reverse()  # chronological
+            await asyncio.to_thread(backfill_user_sync, uid, data["name"], data["messages"])
+        print("[backfill] done.")
+    except Exception as e:
+        print(f"[backfill] failed: {e}")
+
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+async def recent_context(channel, limit=CONTEXT_MESSAGES):
+    """Return recent channel messages as a single text transcript, oldest first."""
+    lines = []
+    async for msg in channel.history(limit=limit):
+        if msg.content:
+            lines.append(f"{msg.author.display_name}: {msg.content}")
+    lines.reverse()  # channel.history() yields newest-first; we want chronological
+    return "\n".join(lines)
+
+
+def ask_llm(system, user_text, max_tokens=400):
+    """Send a single prompt to the chosen reply backend and return the text."""
+    messages = [
+        {"role": "system", "content": system},
+        {"role": "user", "content": user_text},
+    ]
+    if REPLY_BACKEND == "ollama":
+        response = ollama_client.chat.completions.create(
+            model=OLLAMA_MODEL, max_tokens=max_tokens, messages=messages,
+        )
+    else:
+        if openai_client is None:
+            raise RuntimeError("REPLY_BACKEND=openai but OPENAI_API_KEY is not set in .env.")
+        response = openai_client.chat.completions.create(
+            model=OPENAI_MODEL, max_completion_tokens=max_tokens, messages=messages,
+        )
+    return (response.choices[0].message.content or "").strip()
+
+
+# Defense-in-depth: the actual token/key strings must never appear in a message
+# the bot posts, no matter how they got into the text.
+_SECRETS = [s for s in (DISCORD_TOKEN, os.environ.get("OPENAI_API_KEY", "")) if s]
+
+
+def scrub_secrets(text):
+    for secret in _SECRETS:
+        text = text.replace(secret, "[redacted]")
+    return text
+
+
+async def send_long(channel, text):
+    """Discord caps messages at 2000 chars — split anything longer."""
+    text = scrub_secrets(text)  # never leak the token/key, even by accident
+    for i in range(0, len(text), 1900):
+        await channel.send(text[i : i + 1900])
+
+
+# ---------------------------------------------------------------------------
+# Events
+# ---------------------------------------------------------------------------
+# Guards against re-scanning on reconnects within one run (on_ready can fire
+# more than once per process). Resets to False every time the bot restarts.
+_scanned_this_run = False
+
+
+@client.event
+async def on_ready():
+    global _scanned_this_run
+    reply_desc = f"Ollama {OLLAMA_MODEL}" if REPLY_BACKEND == "ollama" else f"OpenAI {OPENAI_MODEL}"
+    print(f"Logged in as {client.user}")
+    print(f"  replies: {reply_desc}   |   memory: Ollama {OLLAMA_MODEL}")
+    if BACKFILL_ENABLED and not _scanned_this_run:
+        _scanned_this_run = True
+        asyncio.create_task(run_backfill())  # scan history in the background each startup
+
+
+@client.event
+async def on_message(message):
+    # Never respond to ourselves (prevents infinite loops).
+    if message.author == client.user:
+        return
+
+    content = message.content.strip()
+
+    # Remember what this person says (skip commands) so Ollama can profile them.
+    if content and not content.startswith("!"):
+        await remember_message(message.author.id, message.author.display_name, content)
+
+    # --- Command: make the bot forget everything about you ---------------
+    if content.startswith("!forgetme"):
+        had_data = forget_user(message.author.id)
+        await message.channel.send(
+            "Done — I've forgotten what I knew about you." if had_data
+            else "I didn't have anything remembered about you."
+        )
+        return
+
+    # --- Command: scan the current channel -------------------------------
+    if content.startswith("!scan") and not content.startswith("!scanserver"):
+        parts = content.split()
+        limit = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else 50
+        async with message.channel.typing():
+            transcript = await recent_context(message.channel, limit=limit)
+            if not transcript:
+                await message.channel.send("Nothing to scan here yet.")
+                return
+            summary = await asyncio.to_thread(
+                ask_llm,
+                "You summarize Discord channel activity clearly and briefly.",
+                f"Here are the last {limit} messages from a Discord channel. "
+                f"Give a short, friendly summary of what's been discussed:\n\n{transcript}",
+                600,
+            )
+            await send_long(message.channel, summary)
+        return
+
+    # --- Command: scan every channel in the server -----------------------
+    if content.startswith("!scanserver"):
+        parts = content.split()
+        per_channel = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else 30
+        if message.guild is None:
+            await message.channel.send("That command only works inside a server.")
+            return
+        async with message.channel.typing():
+            blocks = []
+            for channel in message.guild.text_channels:
+                perms = channel.permissions_for(message.guild.me)
+                if not perms.read_message_history:
+                    continue
+                transcript = await recent_context(channel, limit=per_channel)
+                if transcript:
+                    blocks.append(f"### #{channel.name}\n{transcript}")
+            if not blocks:
+                await message.channel.send("Couldn't read any channels. Check my permissions?")
+                return
+            summary = await asyncio.to_thread(
+                ask_llm,
+                "You summarize Discord server activity clearly and briefly.",
+                "Here is recent activity across the channels of a Discord server. "
+                "Give a short summary of what's happening in each channel:\n\n"
+                + "\n\n".join(blocks),
+                1000,
+            )
+            await send_long(message.channel, summary)
+        return
+
+    # --- Reply when the bot is pinged ------------------------------------
+    if client.user in message.mentions:
+        async with message.channel.typing():
+            # Make sure this user's profile reflects their latest messages.
+            await asyncio.to_thread(fold_user_sync, message.author.id)
+
+            prompt_text = message.content.replace(f"<@{client.user.id}>", "").strip()
+            transcript = await recent_context(message.channel)
+            notes = user_notes(message.author.id)
+            user_text = (
+                (f"{notes}\n\n" if notes else "")
+                + f"Recent chat in this channel:\n{transcript}\n\n"
+                + f"{message.author.display_name} just pinged you and said: "
+                + f"\"{prompt_text or '(nothing but the ping)'}\"\n\n"
+                + f"Reply to them."
+            )
+            reply = await asyncio.to_thread(ask_llm, SYSTEM_PROMPT, user_text)
+            await send_long(message.channel, reply or "🤔")
+        return
+
+
+# ---------------------------------------------------------------------------
+# Entry point
+# ---------------------------------------------------------------------------
+if __name__ == "__main__":
+    client.run(DISCORD_TOKEN)

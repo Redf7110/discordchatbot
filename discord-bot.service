@@ -1,0 +1,27 @@
+[Unit]
+# systemd service to keep the Discord bot running 24/7 on a Linux host.
+# Setup instructions are in README.md section 4.
+Description=Discord Chatbot
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+# The Linux user the bot runs as. Change if you're not using "ubuntu".
+User=ubuntu
+
+# Absolute path to the folder containing bot.py and your .env file.
+WorkingDirectory=/home/ubuntu/discordchatbot
+
+# Absolute path to python3. Find yours with:  which python3
+ExecStart=/usr/bin/python3 bot.py
+
+# Restart automatically if the bot crashes or the machine reboots.
+Restart=always
+RestartSec=5
+
+# Send stdout/stderr to the systemd journal (view with: journalctl -u discord-bot).
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target
