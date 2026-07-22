@@ -17,6 +17,13 @@ Config lives in a .env file (copy .env.example -> .env first).
 import asyncio
 import json
 import os
+import shutil
+import signal
+import subprocess
+import sys
+import threading
+import time
+import urllib.request
 import discord
 from openai import OpenAI
 from dotenv import load_dotenv
@@ -37,6 +44,12 @@ OPENAI_MODEL = os.environ.get("OPENAI_MODEL", "gpt-4o-mini")
 # --- Memory: local Ollama (OpenAI-compatible endpoint) ---
 OLLAMA_MODEL = os.environ.get("OLLAMA_MODEL", "llama3.2")
 OLLAMA_BASE_URL = os.environ.get("OLLAMA_BASE_URL", "http://localhost:11434/v1")
+# The server root (strip the trailing /v1) — used for the health check.
+OLLAMA_HOST = OLLAMA_BASE_URL.rsplit("/v1", 1)[0].rstrip("/")
+
+# Auto-start the local Ollama server on launch if it isn't already running.
+# Set OLLAMA_AUTOSTART=off to disable; OLLAMA_BIN to point at a specific binary.
+OLLAMA_AUTOSTART = os.environ.get("OLLAMA_AUTOSTART", "on").lower() not in ("0", "off", "false", "no")
 
 # --- Backfill: read existing history once, on first startup ---
 BACKFILL_ENABLED = os.environ.get("BACKFILL", "on").lower() not in ("0", "off", "false", "no")
@@ -82,6 +95,13 @@ ollama_client = OpenAI(base_url=OLLAMA_BASE_URL, api_key="ollama")
 intents = discord.Intents.default()
 intents.message_content = True
 client = discord.Client(intents=intents)
+
+# Slash (application) commands live on a CommandTree. Optionally set GUILD_ID in
+# .env to a server ID to sync commands to just that guild — they appear instantly,
+# which is handy while developing. Without it, commands sync globally (can take up
+# to ~1h to show up the first time).
+tree = discord.app_commands.CommandTree(client)
+GUILD_ID = os.environ.get("GUILD_ID")
 
 
 # ---------------------------------------------------------------------------
@@ -299,9 +319,41 @@ async def send_long(channel, text):
 # ---------------------------------------------------------------------------
 # Events
 # ---------------------------------------------------------------------------
-# Guards against re-scanning on reconnects within one run (on_ready can fire
-# more than once per process). Resets to False every time the bot restarts.
+# Guards against re-running startup work on reconnects within one run (on_ready
+# can fire more than once per process). Reset every time the bot restarts.
 _scanned_this_run = False
+_synced_this_run = False
+
+
+@tree.command(name="forgetme", description="Make the bot forget everything it remembers about you.")
+async def forgetme(interaction: discord.Interaction):
+    had_data = await asyncio.to_thread(forget_user, interaction.user.id)
+    await interaction.response.send_message(
+        "Done — I've forgotten what I knew about you." if had_data
+        else "I didn't have anything remembered about you.",
+        ephemeral=True,  # only the user who ran it sees the reply
+    )
+
+
+async def sync_commands():
+    """Register slash commands with Discord (once per run)."""
+    global _synced_this_run
+    if _synced_this_run:
+        return
+    _synced_this_run = True
+    try:
+        if GUILD_ID:
+            guild = discord.Object(id=int(GUILD_ID))
+            tree.copy_global_to(guild=guild)
+            synced = await tree.sync(guild=guild)
+            print(f"  slash commands: synced {len(synced)} to guild {GUILD_ID}")
+        else:
+            synced = await tree.sync()
+            print(f"  slash commands: synced {len(synced)} globally "
+                  "(first-time global sync can take up to ~1h to appear)")
+    except Exception as exc:  # don't let a sync hiccup take the bot down
+        _synced_this_run = False  # allow a retry on the next on_ready
+        print(f"  slash commands: sync failed ({exc})")
 
 
 @client.event
@@ -310,6 +362,7 @@ async def on_ready():
     reply_desc = f"Ollama {OLLAMA_MODEL}" if REPLY_BACKEND == "ollama" else f"OpenAI {OPENAI_MODEL}"
     print(f"Logged in as {client.user}")
     print(f"  replies: {reply_desc}   |   memory: Ollama {OLLAMA_MODEL}")
+    await sync_commands()
     if BACKFILL_ENABLED and not _scanned_this_run:
         _scanned_this_run = True
         asyncio.create_task(run_backfill())  # scan history in the background each startup
@@ -327,14 +380,7 @@ async def on_message(message):
     if content and not content.startswith("!"):
         await remember_message(message.author.id, message.author.display_name, content)
 
-    # --- Command: make the bot forget everything about you ---------------
-    if content.startswith("!forgetme"):
-        had_data = forget_user(message.author.id)
-        await message.channel.send(
-            "Done — I've forgotten what I knew about you." if had_data
-            else "I didn't have anything remembered about you."
-        )
-        return
+    # (Forgetting is now the /forgetme slash command — see below.)
 
     # --- Command: scan the current channel -------------------------------
     if content.startswith("!scan") and not content.startswith("!scanserver"):
@@ -407,7 +453,168 @@ async def on_message(message):
 
 
 # ---------------------------------------------------------------------------
-# Entry point
+# Ollama server bootstrap
 # ---------------------------------------------------------------------------
+# The server process, set ONLY if we started it ourselves. We never touch a
+# server that was already running (or managed as a service) — we only stop what
+# we started.
+_ollama_proc = None
+
+
+def _ollama_is_up():
+    """True if the local Ollama server answers on its HTTP port."""
+    try:
+        with urllib.request.urlopen(f"{OLLAMA_HOST}/api/tags", timeout=2) as resp:
+            return resp.status == 200
+    except Exception:
+        return False
+
+
+def _find_ollama_binary():
+    """Locate the `ollama` executable: OLLAMA_BIN, then PATH, then common spots."""
+    env_bin = os.environ.get("OLLAMA_BIN")
+    if env_bin:
+        env_bin = os.path.expanduser(env_bin)
+        if os.path.isfile(env_bin) and os.access(env_bin, os.X_OK):
+            return env_bin
+
+    on_path = shutil.which("ollama")
+    if on_path:
+        return on_path
+
+    for path in (
+        os.path.expanduser("~/ollama/bin/ollama"),
+        "/usr/local/bin/ollama",
+        "/usr/bin/ollama",
+    ):
+        if os.path.isfile(path) and os.access(path, os.X_OK):
+            return path
+    return None
+
+
+def ensure_ollama_running():
+    """Start `ollama serve` if the server isn't already listening.
+
+    Ollama powers per-user memory (and replies when REPLY_BACKEND=ollama), so
+    the bot needs it every run. If we start it, we record the process so we can
+    stop it again on shutdown (stop_ollama). We put it in its own session/process
+    group (start_new_session) so a stray Ctrl-C in the terminal doesn't kill it
+    out from under us — we control its lifecycle explicitly. No-op if a server is
+    already reachable or if OLLAMA_AUTOSTART is disabled.
+    """
+    global _ollama_proc
+    if not OLLAMA_AUTOSTART:
+        return
+    if _ollama_is_up():
+        print(f"[ollama] server already running at {OLLAMA_HOST} (left as-is)")
+        return
+
+    binary = _find_ollama_binary()
+    if binary is None:
+        print("[ollama] WARNING: could not find the `ollama` binary to auto-start. "
+              "Set OLLAMA_BIN in .env, or start it yourself with `ollama serve`.")
+        return
+
+    print(f"[ollama] starting server: {binary} serve")
+    log_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "ollama.log")
+    log_file = open(log_path, "a")
+    try:
+        _ollama_proc = subprocess.Popen(
+            [binary, "serve"],
+            stdout=log_file,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,  # own process group, so we can stop it cleanly
+        )
+    except OSError as exc:
+        print(f"[ollama] WARNING: failed to launch server: {exc}")
+        return
+
+    for _ in range(30):  # wait up to ~15s for it to accept connections
+        time.sleep(0.5)
+        if _ollama_is_up():
+            print(f"[ollama] server is up at {OLLAMA_HOST}")
+            return
+    print(f"[ollama] WARNING: server didn't come up within 15s (see {log_path}).")
+
+
+def stop_ollama():
+    """Stop the Ollama server, but only if this process started it.
+
+    Idempotent: safe to call more than once. Sends SIGTERM to the whole process
+    group (the server plus any model-runner children), escalating to SIGKILL if
+    it doesn't exit promptly.
+    """
+    global _ollama_proc
+    proc, _ollama_proc = _ollama_proc, None
+    if proc is None or proc.poll() is not None:
+        return
+
+    print("[ollama] stopping server we started...")
+    try:
+        os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+    except (ProcessLookupError, PermissionError):
+        proc.terminate()
+    try:
+        proc.wait(timeout=10)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            proc.kill()
+    print("[ollama] server stopped.")
+
+
+# ---------------------------------------------------------------------------
+# Entry point / shutdown handling
+# ---------------------------------------------------------------------------
+def _watch_terminal(loop, stop_event):
+    """Daemon thread: set stop_event when the user types stop/quit/exit.
+
+    Runs in a daemon thread (not the asyncio executor) so its blocking read on
+    stdin can never hold up interpreter shutdown.
+    """
+    for line in sys.stdin:
+        if line.strip().lower() in ("stop", "quit", "exit"):
+            print("[shutdown] 'stop' received from terminal.")
+            loop.call_soon_threadsafe(stop_event.set)
+            return
+
+
+async def _close_when_requested(stop_event):
+    await stop_event.wait()
+    print("[shutdown] closing Discord connection...")
+    await client.close()
+
+
+async def main():
+    ensure_ollama_running()
+
+    loop = asyncio.get_running_loop()
+    stop_event = asyncio.Event()
+
+    # Ctrl-C (SIGINT) and `kill` (SIGTERM) trigger the same graceful shutdown.
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        try:
+            loop.add_signal_handler(sig, stop_event.set)
+        except (NotImplementedError, RuntimeError):
+            pass  # e.g. non-main thread or unsupported platform
+
+    threading.Thread(target=_watch_terminal, args=(loop, stop_event), daemon=True).start()
+    closer = asyncio.create_task(_close_when_requested(stop_event))
+
+    try:
+        async with client:
+            await client.start(DISCORD_TOKEN)
+    finally:
+        closer.cancel()
+        stop_ollama()
+
+
 if __name__ == "__main__":
-    client.run(DISCORD_TOKEN)
+    print("[bot] running — type 'stop' (or Ctrl-C) to shut down.")
+    try:
+        asyncio.run(main())
+    except KeyboardInterrupt:
+        pass
+    finally:
+        stop_ollama()  # belt-and-suspenders if we exit before main()'s finally
