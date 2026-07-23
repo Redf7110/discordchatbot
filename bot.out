@@ -1,0 +1,90 @@
+[bot] running — type 'stop' (or Ctrl-C) to shut down.
+[ollama] starting server: /home/jongsunlee/ollama/bin/ollama serve
+[ollama] server is up at http://localhost:11434
+[memtrace] enabled — logging every 300s
+Logged in as Potato's Fry#5501
+  replies: Ollama qwen2.5:14b   |   memory: Ollama qwen2.5:14b
+  slash commands: synced 1 to guild 1465849982224433349
+[backfill] scanning up to 200 messages per channel...
+[backfill] 1084 messages from 28 user(s); distilling via Ollama...
+[memtrace] RSS=319MB  tracked_users=31  cached_discord_msgs=0
+[memtrace]   <frozen importlib._bootstrap_external>:781: size=2250 KiB, count=18362, average=125 B
+[memtrace]   <frozen abc>:106: size=1373 KiB, count=4285, average=328 B
+[memtrace]   /home/jongsunlee/projects/discordchatbot/.venv/lib/python3.13/site-packages/pydantic/fields.py:567: size=1083 KiB, count=5623, average=197 B
+[memtrace]   /home/jongsunlee/projects/discordchatbot/.venv/lib/python3.13/site-packages/typing_inspection/introspection.py:444: size=637 KiB, count=3019, average=216 B
+[memtrace]   /home/jongsunlee/projects/discordchatbot/.venv/lib/python3.13/site-packages/typing_extensions.py:1204: size=459 KiB, count=1975, average=238 B
+[backfill] done.
+[memtrace] RSS=431MB  tracked_users=31  cached_discord_msgs=0
+[memtrace]   <frozen importlib._bootstrap_external>:781: size=2248 KiB, count=18344, average=125 B
+[memtrace]   <frozen abc>:106: size=1373 KiB, count=4285, average=328 B
+[memtrace]   /home/jongsunlee/projects/discordchatbot/.venv/lib/python3.13/site-packages/pydantic/fields.py:567: size=1083 KiB, count=5623, average=197 B
+[memtrace]   /home/jongsunlee/projects/discordchatbot/.venv/lib/python3.13/site-packages/typing_inspection/introspection.py:444: size=637 KiB, count=3019, average=216 B
+[memtrace]   /home/jongsunlee/projects/discordchatbot/.venv/lib/python3.13/site-packages/typing_extensions.py:1204: size=459 KiB, count=1975, average=238 B
+[memtrace] largest growth since last snapshot:
+[memtrace]   +102.6KB  /home/jongsunlee/miniconda3/lib/python3.13/tracemalloc.py:67: size=103 KiB (+103 KiB), count=1641 (+1641), average=64 B
+[memtrace]   +92.6KB  /home/jongsunlee/miniconda3/lib/python3.13/tracemalloc.py:193: size=92.6 KiB (+92.6 KiB), count=1975 (+1975), average=48 B
+[memtrace]   +10.6KB  /home/jongsunlee/miniconda3/lib/python3.13/tracemalloc.py:558: size=10.6 KiB (+10.6 KiB), count=158 (+157), average=69 B
+[memtrace] RSS=432MB  tracked_users=31  cached_discord_msgs=0
+[memtrace]   <frozen importlib._bootstrap_external>:781: size=2246 KiB, count=18329, average=126 B
+[memtrace]   <frozen abc>:106: size=1373 KiB, count=4285, average=328 B
+[memtrace]   /home/jongsunlee/projects/discordchatbot/.venv/lib/python3.13/site-packages/pydantic/fields.py:567: size=1083 KiB, count=5622, average=197 B
+[memtrace]   /home/jongsunlee/projects/discordchatbot/.venv/lib/python3.13/site-packages/typing_inspection/introspection.py:444: size=637 KiB, count=3019, average=216 B
+[memtrace]   /home/jongsunlee/miniconda3/lib/python3.13/asyncio/sslproto.py:278: size=512 KiB, count=4, average=128 KiB
+[memtrace] largest growth since last snapshot:
+[memtrace]   +256.3KB  /home/jongsunlee/projects/discordchatbot/.venv/lib/python3.13/site-packages/httpcore/_backends/sync.py:128: size=256 KiB (+256 KiB), count=8 (+8), average=32.0 KiB
+[memtrace]   +256.1KB  /home/jongsunlee/miniconda3/lib/python3.13/asyncio/sslproto.py:278: size=512 KiB (+256 KiB), count=4 (+2), average=128 KiB
+[memtrace]   +155.5KB  /home/jongsunlee/miniconda3/lib/python3.13/tracemalloc.py:115: size=155 KiB (+155 KiB), count=1990 (+1990), average=80 B
+[memtrace] RSS=432MB  tracked_users=31  cached_discord_msgs=0
+[memtrace]   <frozen importlib._bootstrap_external>:781: size=2246 KiB, count=18329, average=126 B
+[memtrace]   <frozen abc>:106: size=1373 KiB, count=4285, average=328 B
+[memtrace]   /home/jongsunlee/projects/discordchatbot/.venv/lib/python3.13/site-packages/pydantic/fields.py:567: size=1083 KiB, count=5622, average=197 B
+[memtrace]   /home/jongsunlee/projects/discordchatbot/.venv/lib/python3.13/site-packages/typing_inspection/introspection.py:444: size=637 KiB, count=3019, average=216 B
+[memtrace]   /home/jongsunlee/miniconda3/lib/python3.13/asyncio/sslproto.py:278: size=512 KiB, count=4, average=128 KiB
+[memtrace] largest growth since last snapshot:
+[memtrace]   +20.1KB  /home/jongsunlee/projects/discordchatbot/.venv/lib/python3.13/site-packages/httpx/_models.py:162: size=30.8 KiB (+20.1 KiB), count=505 (+323), average=62 B
+[memtrace]   +7.2KB  /home/jongsunlee/projects/discordchatbot/.venv/lib/python3.13/site-packages/aiohttp/client_proto.py:326: size=12.8 KiB (+7354 B), count=156 (+91), average=84 B
+[memtrace] RSS=433MB  tracked_users=33  cached_discord_msgs=0
+[memtrace]   <frozen importlib._bootstrap_external>:781: size=2246 KiB, count=18329, average=126 B
+[memtrace]   <frozen abc>:106: size=1373 KiB, count=4285, average=328 B
+[memtrace]   /home/jongsunlee/projects/discordchatbot/.venv/lib/python3.13/site-packages/pydantic/fields.py:567: size=1083 KiB, count=5622, average=197 B
+[memtrace]   /home/jongsunlee/projects/discordchatbot/.venv/lib/python3.13/site-packages/typing_inspection/introspection.py:444: size=637 KiB, count=3019, average=216 B
+[memtrace]   /home/jongsunlee/projects/discordchatbot/.venv/lib/python3.13/site-packages/typing_extensions.py:1204: size=459 KiB, count=1975, average=238 B
+[memtrace] largest growth since last snapshot:
+[memtrace]   +22.1KB  /home/jongsunlee/projects/discordchatbot/.venv/lib/python3.13/site-packages/discord/abc.py:579: size=24.8 KiB (+22.1 KiB), count=396 (+354), average=64 B
+[memtrace]   +21.3KB  /home/jongsunlee/miniconda3/lib/python3.13/json/decoder.py:361: size=91.5 KiB (+21.3 KiB), count=929 (+379), average=101 B
+[memtrace]   +12.4KB  /home/jongsunlee/projects/discordchatbot/.venv/lib/python3.13/site-packages/discord/abc.py:372: size=13.9 KiB (+12.4 KiB), count=396 (+354), average=36 B
+[memtrace] RSS=433MB  tracked_users=35  cached_discord_msgs=0
+[memtrace]   <frozen importlib._bootstrap_external>:781: size=2246 KiB, count=18329, average=126 B
+[memtrace]   <frozen abc>:106: size=1373 KiB, count=4285, average=328 B
+[memtrace]   /home/jongsunlee/projects/discordchatbot/.venv/lib/python3.13/site-packages/pydantic/fields.py:567: size=1083 KiB, count=5622, average=197 B
+[memtrace]   /home/jongsunlee/miniconda3/lib/python3.13/asyncio/sslproto.py:278: size=768 KiB, count=6, average=128 KiB
+[memtrace]   /home/jongsunlee/projects/discordchatbot/.venv/lib/python3.13/site-packages/typing_inspection/introspection.py:444: size=637 KiB, count=3019, average=216 B
+[memtrace] largest growth since last snapshot:
+[memtrace]   +512.1KB  /home/jongsunlee/miniconda3/lib/python3.13/asyncio/sslproto.py:278: size=768 KiB (+512 KiB), count=6 (+4), average=128 KiB
+[memtrace]   +15.4KB  /home/jongsunlee/projects/discordchatbot/.venv/lib/python3.13/site-packages/aiohttp/client_proto.py:326: size=20.9 KiB (+15.4 KiB), count=262 (+197), average=82 B
+[memtrace] RSS=435MB  tracked_users=37  cached_discord_msgs=0
+[memtrace]   <frozen importlib._bootstrap_external>:781: size=2246 KiB, count=18329, average=126 B
+[memtrace]   <frozen abc>:106: size=1373 KiB, count=4285, average=328 B
+[memtrace]   /home/jongsunlee/projects/discordchatbot/.venv/lib/python3.13/site-packages/pydantic/fields.py:567: size=1083 KiB, count=5622, average=197 B
+[memtrace]   /home/jongsunlee/miniconda3/lib/python3.13/asyncio/sslproto.py:278: size=768 KiB, count=6, average=128 KiB
+[memtrace]   /home/jongsunlee/projects/discordchatbot/.venv/lib/python3.13/site-packages/typing_inspection/introspection.py:444: size=637 KiB, count=3019, average=216 B
+[memtrace] largest growth since last snapshot:
+[memtrace]   +64.1KB  /home/jongsunlee/projects/discordchatbot/.venv/lib/python3.13/site-packages/httpcore/_backends/sync.py:128: size=64.1 KiB (+64.1 KiB), count=2 (+2), average=32.0 KiB
+[memtrace]   +44.3KB  /home/jongsunlee/projects/discordchatbot/.venv/lib/python3.13/site-packages/openai/_utils/_json.py:25: size=48.9 KiB (+44.3 KiB), count=21 (+19), average=2385 B
+[memtrace]   +28.9KB  /home/jongsunlee/projects/discordchatbot/.venv/lib/python3.13/site-packages/httpx/_models.py:162: size=50.1 KiB (+28.9 KiB), count=875 (+529), average=59 B
+[memtrace]   +23.1KB  /home/jongsunlee/miniconda3/lib/python3.13/json/decoder.py:361: size=111 KiB (+23.1 KiB), count=1028 (+106), average=111 B
+[memtrace]   +15.5KB  /home/jongsunlee/projects/discordchatbot/.venv/lib/python3.13/site-packages/httpcore/_sync/http11.py:205: size=17.4 KiB (+15.5 KiB), count=20 (+18), average=891 B
+[memtrace] RSS=437MB  tracked_users=37  cached_discord_msgs=0
+[memtrace]   <frozen importlib._bootstrap_external>:781: size=2246 KiB, count=18329, average=126 B
+[memtrace]   <frozen abc>:106: size=1373 KiB, count=4285, average=328 B
+[memtrace]   /home/jongsunlee/projects/discordchatbot/.venv/lib/python3.13/site-packages/pydantic/fields.py:567: size=1083 KiB, count=5622, average=197 B
+[memtrace]   /home/jongsunlee/projects/discordchatbot/.venv/lib/python3.13/site-packages/typing_inspection/introspection.py:444: size=637 KiB, count=3019, average=216 B
+[memtrace]   /home/jongsunlee/miniconda3/lib/python3.13/asyncio/sslproto.py:278: size=512 KiB, count=4, average=128 KiB
+[memtrace] largest growth since last snapshot:
+[memtrace]   +64.1KB  /home/jongsunlee/projects/discordchatbot/.venv/lib/python3.13/site-packages/httpcore/_backends/sync.py:128: size=128 KiB (+64.1 KiB), count=4 (+2), average=32.0 KiB
+[memtrace]   +38.0KB  /home/jongsunlee/miniconda3/lib/python3.13/json/decoder.py:361: size=149 KiB (+38.0 KiB), count=1271 (+243), average=120 B
+[memtrace]   +14.0KB  /home/jongsunlee/projects/discordchatbot/bot.py:504: size=14.0 KiB (+14.0 KiB), count=1 (+1), average=14.0 KiB
+[shutdown] closing Discord connection...
+[ollama] stopping server we started...
+[memory] Ollama distill failed (keeping buffer to retry): Connection error.
+[ollama] server stopped.

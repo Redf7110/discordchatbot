@@ -5,6 +5,9 @@
 user_memory.json
 user_memory.json.tmp
 
+# Persona built from your Discord export (personal data)
+persona.json
+
 # Python
 __pycache__/
 *.py[cod]
