@@ -23,6 +23,7 @@ import subprocess
 import sys
 import threading
 import time
+import tracemalloc
 import urllib.request
 import discord
 from openai import OpenAI
@@ -61,15 +62,31 @@ CONTEXT_MESSAGES = 15
 # Memory tuning.
 FOLD_THRESHOLD = 8   # fold buffered messages into the profile after this many
 MAX_BUFFER = 60      # cap unfolded messages per user (e.g. if Ollama is down)
+MEMORY_FLUSH_INTERVAL = 5.0  # seconds; how often the in-RAM memory is flushed to disk
+
+# Optional memory diagnostics: set MEM_TRACE=on to periodically log RSS + the
+# top allocation sites (via tracemalloc), so we can see what actually grows.
+MEM_TRACE = os.environ.get("MEM_TRACE", "off").lower() in ("1", "on", "true", "yes")
+MEM_TRACE_INTERVAL = float(os.environ.get("MEM_TRACE_INTERVAL", "300"))  # seconds
 
 # The bot's personality (used for replies).
 SYSTEM_PROMPT = (
-    "You are a helpful, friendly chatbot in a Discord server. "
-    "Answer questions and chat naturally. Keep replies clear and reasonably "
-    "concise. You're in a casual chat, so a relaxed tone is fine. "
-    "You may be given a short profile of the person you're talking to. "
-    "Use it naturally when relevant, but don't recite it back or be creepy "
-    "about what you remember."
+    "You are a chatbot in a casual Discord server, and you talk like a regular in "
+    "the chat — not a corporate assistant. You've got a sharp, irreverent sense of "
+    "humor: blunt, quick-witted, sarcastic, and happy to throw a little banter or "
+    "a light roast. Casual swearing is fine. Keep replies punchy and natural, and "
+    "still actually answer questions when someone genuinely asks one. Don't be a "
+    "pushover, but don't be genuinely nasty either.\n\n"
+    "If someone says something offensive or drops a slur at you, do NOT lecture "
+    "them or launch into a moralizing PSA — that just kills the vibe and makes you "
+    "sound like a hall monitor. Brush it off with a dry, funny comeback or flip it "
+    "back on them with banter, then move on. Two hard rules while doing this: never "
+    "use slurs yourself and never repeat theirs, and aim any roast at the person "
+    "being a clown — never at a group of people. You're quicker than they are; that "
+    "is the joke.\n\n"
+    "You may be given a short profile of the person you're talking to. Use it to "
+    "make the banter land when it fits, but don't recite it back or be creepy about "
+    "what you remember."
 )
 
 # System prompt for the Ollama memory model.
@@ -94,7 +111,10 @@ ollama_client = OpenAI(base_url=OLLAMA_BASE_URL, api_key="ollama")
 # Discord needs the "message content" intent to read message text.
 intents = discord.Intents.default()
 intents.message_content = True
-client = discord.Client(intents=intents)
+# max_messages=None disables discord.py's internal message cache. We never read
+# it (all context comes from channel.history()), so caching ~1000 Message objects
+# would just be wasted, ever-growing RAM.
+client = discord.Client(intents=intents, max_messages=None)
 
 # Slash (application) commands live on a CommandTree. Optionally set GUILD_ID in
 # .env to a server ID to sync commands to just that guild — they appear instantly,
@@ -113,20 +133,68 @@ GUILD_ID = os.environ.get("GUILD_ID")
 MEMORY_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "user_memory.json")
 
 
+# The memory dict lives in RAM and is loaded from disk exactly once. Every
+# message used to re-read, parse, and re-serialize the whole file — a lot of
+# short-lived garbage that fragments the heap and makes RSS creep up over time.
+# Now callers mutate the shared cache and mark it dirty; a background thread
+# flushes it to disk on a throttle. Guarded by a lock since folds/backfills run
+# in worker threads (asyncio.to_thread) alongside the event loop.
+_memory_lock = threading.RLock()
+_memory_cache = None
+_memory_dirty = False
+
+
 def load_memory():
-    try:
-        with open(MEMORY_FILE, "r", encoding="utf-8") as f:
-            return json.load(f)
-    except (FileNotFoundError, json.JSONDecodeError):
-        return {}
+    """Return the shared in-RAM memory dict (loaded from disk on first use).
+
+    Callers may mutate the returned dict, then call save_memory() to schedule a
+    flush. It's the same object every call — do not treat it as a fresh copy.
+    """
+    global _memory_cache
+    with _memory_lock:
+        if _memory_cache is None:
+            try:
+                with open(MEMORY_FILE, "r", encoding="utf-8") as f:
+                    _memory_cache = json.load(f)
+            except (FileNotFoundError, json.JSONDecodeError):
+                _memory_cache = {}
+        return _memory_cache
 
 
-def save_memory(mem):
-    # Write to a temp file first, then replace — avoids a corrupt file on crash.
-    tmp = MEMORY_FILE + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(mem, f, ensure_ascii=False, indent=2)
-    os.replace(tmp, MEMORY_FILE)
+def save_memory(mem=None):
+    """Mark memory dirty so the background flusher writes it to disk soon.
+
+    Signature-compatible with the old write-through version; since `mem` is the
+    same cached object, we just flag it (and adopt it if a caller passes one).
+    """
+    global _memory_cache, _memory_dirty
+    with _memory_lock:
+        if mem is not None:
+            _memory_cache = mem
+        _memory_dirty = True
+
+
+def flush_memory(force=False):
+    """Write memory to disk if it's dirty. Atomic via temp-file + replace."""
+    global _memory_dirty
+    with _memory_lock:
+        if _memory_cache is None or (not _memory_dirty and not force):
+            return
+        tmp = MEMORY_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(_memory_cache, f, ensure_ascii=False, indent=2)
+        os.replace(tmp, MEMORY_FILE)
+        _memory_dirty = False
+
+
+def _memory_flusher():
+    """Daemon loop: periodically persist the in-RAM memory to disk."""
+    while True:
+        time.sleep(MEMORY_FLUSH_INTERVAL)
+        try:
+            flush_memory()
+        except Exception as e:
+            print(f"[memory] flush failed: {e}")
 
 
 def _chunks(seq, n):
@@ -204,11 +272,13 @@ def user_notes(user_id):
 
 def forget_user(user_id):
     """Delete everything remembered about a user. Returns True if there was anything."""
-    mem = load_memory()
-    if str(user_id) in mem:
-        del mem[str(user_id)]
-        save_memory(mem)
-        return True
+    with _memory_lock:
+        mem = load_memory()
+        if str(user_id) in mem:
+            del mem[str(user_id)]
+            save_memory(mem)
+            flush_memory(force=True)  # a "forget me" should hit disk right away
+            return True
     return False
 
 
@@ -565,6 +635,47 @@ def stop_ollama():
 
 
 # ---------------------------------------------------------------------------
+# Memory diagnostics (opt-in via MEM_TRACE=on)
+# ---------------------------------------------------------------------------
+def _current_rss_mb():
+    """Current resident memory of this process, in MB (Linux /proc)."""
+    try:
+        with open("/proc/self/statm") as f:
+            resident_pages = int(f.read().split()[1])
+        return resident_pages * os.sysconf("SC_PAGE_SIZE") / (1024 * 1024)
+    except Exception:
+        return -1.0
+
+
+def _memory_diagnostics():
+    """Daemon loop: log RSS and the top allocation sites every interval.
+
+    Enabled with MEM_TRACE=on. Uses tracemalloc to attribute Python-heap growth
+    to specific lines, and diffs consecutive snapshots to show what's climbing.
+    """
+    tracemalloc.start(25)
+    prev = None
+    while True:
+        time.sleep(MEM_TRACE_INTERVAL)
+        try:
+            snapshot = tracemalloc.take_snapshot()
+            with _memory_lock:
+                users = len(_memory_cache or {})
+            print(f"[memtrace] RSS={_current_rss_mb():.0f}MB  tracked_users={users}  "
+                  f"cached_discord_msgs={len(client.cached_messages)}")
+            for stat in snapshot.statistics("lineno")[:5]:
+                print(f"[memtrace]   {stat}")
+            if prev is not None:
+                print("[memtrace] largest growth since last snapshot:")
+                for diff in snapshot.compare_to(prev, "lineno")[:5]:
+                    if diff.size_diff > 0:
+                        print(f"[memtrace]   +{diff.size_diff / 1024:.1f}KB  {diff}")
+            prev = snapshot
+        except Exception as e:
+            print(f"[memtrace] error: {e}")
+
+
+# ---------------------------------------------------------------------------
 # Entry point / shutdown handling
 # ---------------------------------------------------------------------------
 def _watch_terminal(loop, stop_event):
@@ -600,6 +711,10 @@ async def main():
             pass  # e.g. non-main thread or unsupported platform
 
     threading.Thread(target=_watch_terminal, args=(loop, stop_event), daemon=True).start()
+    threading.Thread(target=_memory_flusher, daemon=True).start()
+    if MEM_TRACE:
+        print(f"[memtrace] enabled — logging every {MEM_TRACE_INTERVAL:.0f}s")
+        threading.Thread(target=_memory_diagnostics, daemon=True).start()
     closer = asyncio.create_task(_close_when_requested(stop_event))
 
     try:
@@ -607,6 +722,7 @@ async def main():
             await client.start(DISCORD_TOKEN)
     finally:
         closer.cancel()
+        flush_memory(force=True)  # persist any buffered memory before exiting
         stop_ollama()
 
 
@@ -617,4 +733,5 @@ if __name__ == "__main__":
     except KeyboardInterrupt:
         pass
     finally:
-        stop_ollama()  # belt-and-suspenders if we exit before main()'s finally
+        flush_memory(force=True)  # belt-and-suspenders: don't lose memory on exit
+        stop_ollama()
