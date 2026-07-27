@@ -124,6 +124,10 @@ def load_persona():
 
 PERSONA = load_persona()
 
+# Live on/off switch for persona mode, flipped with the /persona command. Starts
+# on if a persona is loaded; the /persona command lets you toggle without a restart.
+_persona_active = PERSONA is not None
+
 
 # How many of your real messages to show the model as examples per reply. Drawn
 # fresh from the full pool each time, so the voice stays varied. Big values need
@@ -132,23 +136,33 @@ PERSONA_EXAMPLE_COUNT = int(os.environ.get("PERSONA_EXAMPLES", "1000"))
 
 
 def persona_system(persona):
-    """Build the reply system prompt that makes the bot talk like you."""
+    """Build the reply system prompt from the persona definition.
+
+    If the persona carries a full hand-written 'prompt' (personality/system
+    prompt), that is used as-is. Otherwise we fall back to a generated wrapper
+    around the distilled style guide. In both cases we append a sample of the
+    person's real messages so the model matches their actual typing.
+    """
     name = persona.get("name", "me")
-    # Sample from every message if available, else the curated examples.
+    if persona.get("prompt"):
+        base = persona["prompt"]
+    else:
+        base = (
+            f"You ARE {name}, chatting in a Discord server — a real person, not an "
+            f"assistant. Reply exactly as {name} would, matching their voice precisely.\n\n"
+            f"{name}'s writing style:\n{persona.get('persona', '')}\n\n"
+            "Never say you're an AI, a bot, or a language model, and never break "
+            "character. Write in English only. Output ONLY your reply message."
+        )
     pool = persona.get("messages") or persona.get("examples") or []
-    sample = random.sample(pool, min(PERSONA_EXAMPLE_COUNT, len(pool))) if pool else []
-    examples = "\n".join(f"- {e}" for e in sample)
-    return (
-        f"You ARE {name}, chatting in a Discord server — a real person, not an "
-        f"assistant. Reply exactly as {name} would, matching their voice precisely.\n\n"
-        f"{name}'s writing style:\n{persona['persona']}\n\n"
-        f"Real examples of how {name} writes (match this length, tone, casing, and "
-        f"phrasing — but do NOT copy them verbatim):\n{examples}\n\n"
-        "Keep replies as short as those examples unless more is genuinely needed. "
-        "Never say you're an AI, a bot, or a language model, and never break character. "
-        "Write in English only. Output ONLY your reply message — no explanations, no "
-        "notes to yourself, no alternate versions, nothing else."
-    )
+    if pool:
+        sample = random.sample(pool, min(PERSONA_EXAMPLE_COUNT, len(pool)))
+        examples = "\n".join(f"- {e}" for e in sample)
+        base += (
+            "\n\nReal messages this person has actually sent — match their casing, "
+            "length, punctuation, and slang (do NOT copy them verbatim):\n" + examples
+        )
+    return base
 
 # System prompt for the Ollama memory model.
 PROFILE_SYSTEM = (
@@ -467,6 +481,37 @@ async def forgetme(interaction: discord.Interaction):
     )
 
 
+@tree.command(name="persona", description="Turn persona mode (bot talks like you) on or off.")
+@discord.app_commands.describe(mode="on, off, or status")
+@discord.app_commands.choices(mode=[
+    discord.app_commands.Choice(name="on", value="on"),
+    discord.app_commands.Choice(name="off", value="off"),
+    discord.app_commands.Choice(name="status", value="status"),
+])
+async def persona(interaction: discord.Interaction, mode: discord.app_commands.Choice[str]):
+    global _persona_active
+    # Owner-only: this changes the bot's voice for everyone.
+    if OWNER_ID is None or interaction.user.id != OWNER_ID:
+        await interaction.response.send_message("Only my owner can change that.", ephemeral=True)
+        return
+    if PERSONA is None:
+        await interaction.response.send_message(
+            "No persona is loaded — run ingest_export.py to build persona.json first.",
+            ephemeral=True)
+        return
+
+    if mode.value == "on":
+        _persona_active = True
+    elif mode.value == "off":
+        _persona_active = False
+    state = "ON" if _persona_active else "OFF"
+    name = PERSONA.get("name", "you")
+    await interaction.response.send_message(
+        f"Persona mode is **{state}**" + (f" — I'll reply as {name}." if _persona_active
+                                          else " — back to my normal voice."),
+        ephemeral=True)
+
+
 async def sync_commands():
     """Register slash commands with Discord (once per run)."""
     global _synced_this_run
@@ -579,7 +624,8 @@ async def on_message(message):
                 + f"\"{prompt_text or '(nothing but the ping)'}\"\n\n"
                 + f"Reply to them."
             )
-            system = persona_system(PERSONA) if PERSONA is not None else SYSTEM_PROMPT
+            use_persona = PERSONA is not None and _persona_active
+            system = persona_system(PERSONA) if use_persona else SYSTEM_PROMPT
             if message.author.id == OWNER_ID:
                 system += OWNER_NOTE.format(name=message.author.display_name)
             reply = await asyncio.to_thread(ask_llm, system, user_text)
